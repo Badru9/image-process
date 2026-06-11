@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Image Processing</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; display: flex; justify-content: center; padding: 2rem; }
+    .container { max-width: 600px; width: 100%; }
+    h1 { margin-bottom: 1.5rem; font-size: 1.5rem; }
+    .upload-zone { border: 2px dashed #ccc; border-radius: 8px; padding: 2rem; text-align: center; cursor: pointer; transition: border-color 0.2s; }
+    .upload-zone.dragover { border-color: #4a90d9; background: #f0f7ff; }
+    .upload-zone p { margin-bottom: 0.5rem; }
+    .upload-zone small { color: #888; }
+    input[type="file"] { display: none; }
+    .status { margin-top: 1.5rem; padding: 1rem; border-radius: 8px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+    .status h2 { font-size: 1rem; margin-bottom: 0.5rem; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 600; }
+    .badge.pending { background: #fff3cd; color: #856404; }
+    .badge.processing { background: #cce5ff; color: #004085; }
+    .badge.completed { background: #d4edda; color: #155724; }
+    .badge.failed { background: #f8d7da; color: #721c24; }
+    .download-btn { display: inline-block; margin-top: 0.75rem; padding: 0.5rem 1rem; background: #4a90d9; color: #fff; border: none; border-radius: 4px; cursor: pointer; text-decoration: none; font-size: 0.9rem; }
+    .download-btn:hover { background: #357abd; }
+    .error-msg { color: #721c24; margin-top: 0.5rem; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>📷 Image Processor</h1>
+
+    <div class="upload-zone" id="dropZone">
+      <p>Drag &amp; drop an image here, or click to select</p>
+      <small>JPG, PNG, WebP — max 20 MB</small>
+      <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp" />
+    </div>
+
+    <div class="status hidden" id="statusPanel">
+      <h2>Job Status</h2>
+      <p>Job ID: <code id="jobId"></code></p>
+      <p>Status: <span class="badge" id="statusBadge"></span></p>
+      <div id="errorSection" class="hidden">
+        <p class="error-msg" id="errorMsg"></p>
+      </div>
+      <div id="downloadSection" class="hidden">
+        <a class="download-btn" id="downloadBtn" href="#" download>Download Processed Image</a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const dropZone = document.getElementById('dropZone');
+    const fileInput = document.getElementById('fileInput');
+    const statusPanel = document.getElementById('statusPanel');
+    const jobIdEl = document.getElementById('jobId');
+    const statusBadge = document.getElementById('statusBadge');
+    const errorSection = document.getElementById('errorSection');
+    const errorMsg = document.getElementById('errorMsg');
+    const downloadSection = document.getElementById('downloadSection');
+    const downloadBtn = document.getElementById('downloadBtn');
+
+    // Click to select file
+    dropZone.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', (e) => {
+      if (e.target.files.length > 0) uploadFile(e.target.files[0]);
+    });
+
+    // Drag and drop
+    dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('dragover'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      if (e.dataTransfer.files.length > 0) uploadFile(e.dataTransfer.files[0]);
+    });
+
+    async function uploadFile(file) {
+      const formData = new FormData();
+      formData.append('image', file);
+
+      try {
+        const res = await fetch('/api/upload', { method: 'POST', body: formData });
+        const data = await res.json();
+
+        if (!res.ok) {
+          alert(data.error || 'Upload failed');
+          return;
+        }
+
+        showStatus(data.job_id, 'pending');
+        pollStatus(data.job_id);
+      } catch (err) {
+        alert('Upload failed: ' + err.message);
+      }
+    }
+
+    function showStatus(jobId, status, error) {
+      statusPanel.classList.remove('hidden');
+      jobIdEl.textContent = jobId;
+      statusBadge.textContent = status;
+      statusBadge.className = 'badge ' + status;
+      errorSection.classList.add('hidden');
+      downloadSection.classList.add('hidden');
+
+      if (status === 'failed' && error) {
+        errorSection.classList.remove('hidden');
+        errorMsg.textContent = error;
+      }
+    }
+
+    function pollStatus(jobId) {
+      let delay = 1000;       // Start at 1 second
+      const maxDelay = 10000;  // Cap at 10 seconds
+
+      async function check() {
+        try {
+          const res = await fetch('/api/jobs/' + jobId + '/status');
+          const data = await res.json();
+
+          showStatus(jobId, data.status, data.error);
+
+          if (data.status === 'completed') {
+            downloadSection.classList.remove('hidden');
+            downloadBtn.href = data.download_url;
+            return; // Stop polling
+          }
+
+          if (data.status === 'failed') {
+            return; // Stop polling
+          }
+
+          // Exponential backoff with jitter
+          delay = Math.min(delay * 1.5, maxDelay);
+          const jitter = delay * 0.2 * (Math.random() * 2 - 1); // ±20%
+          setTimeout(check, delay + jitter);
+        } catch (err) {
+          // Network error — retry with same delay
+          setTimeout(check, delay);
+        }
+      }
+
+      check();
+    }
+  </script>
+</body>
+</html>
