@@ -15,5 +15,3 @@ RUN mkdir -p public/uploads
 EXPOSE 4000
 
 USER node
-
-CMD ["node", "dist/index.js"]
