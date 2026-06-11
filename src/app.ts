@@ -1,5 +1,6 @@
 import express, { Request, Response } from "express";
 import cors from "cors";
+import { resolve } from "path";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { uploadHandler } from "./controllers/uploadController.js";
 import { jobHandler } from "./controllers/jobController.js";
@@ -11,12 +12,10 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(express.static(resolve("src/public")));
 
 app.get("/", (_req: Request, res: Response) => {
-  res.json({
-    status: "Hello from the Image Processing API!",
-    message: "📷🔄️",
-  });
+  res.redirect("/index.html");
 });
 
 app.get("/api/health", (_req: Request, res: Response) => {
