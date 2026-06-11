@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { jobService } from "../services/jobService.js";
-import { ImageService } from "../services/imageService.js";
+import { imageQueue } from "../queue/jobQueue.js";
 import { uploadSingle } from "../middleware/uploadMiddleware.js";
 
 const uploadHandler = [
@@ -30,34 +30,27 @@ const uploadHandler = [
         return;
       }
 
-      const imageService = new ImageService();
+      // Save uploaded file to disk so the worker can read it
+      const { writeFile, mkdir } = await import("fs/promises");
+      const { resolve } = await import("path");
+      const uploadsDir = resolve("./public/uploads");
+      await mkdir(uploadsDir, { recursive: true });
+      const tempPath = resolve(uploadsDir, `temp-${Date.now()}-${file.originalname}`);
+      await writeFile(tempPath, file.buffer);
 
-      // Create job and return immediately — process in background
+      // Create job in-memory store
       const job = jobService.createJob({
         fileName: file.originalname,
         fileType: file.mimetype,
         fileSize: file.size,
       });
 
-      // Fire-and-forget: process image after responding
-      const jobId = job.id;
-      const fileBuffer = file.buffer;
-
-      setTimeout(async () => {
-        try {
-          jobService.updateJobStatus(jobId, { status: "processing" });
-          await imageService.processImage(jobId, fileBuffer);
-
-          const downloadUrl = `/uploads/${jobId}.webp`;
-          const processedFilePath = `./public/uploads/${jobId}.webp`;
-          jobService.completeJob(jobId, downloadUrl, processedFilePath);
-          console.log(`Job ${jobId} completed successfully`);
-        } catch (processingError: unknown) {
-          const message = processingError instanceof Error ? processingError.message : String(processingError);
-          jobService.failJob(jobId, message);
-          console.error(`Job ${jobId} failed:`, message);
-        }
-      }, 0);
+      // Enqueue to BullMQ for worker processing
+      await imageQueue.add("process-image", {
+        jobId: job.id,
+        filePath: tempPath,
+        originalName: file.originalname,
+      });
 
       res.status(200).json({ job_id: job.id, status: "pending" });
     } catch (error) {
