@@ -1,17 +1,41 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
 import request from "supertest";
+
+// ── Mock BullMQ before importing app (avoids Redis connection) ───────────────
+const { mockAdd } = vi.hoisted(() => {
+  const mockAdd = vi.fn().mockResolvedValue({ id: "mock-job-1" });
+  return { mockAdd };
+});
+vi.mock("bullmq", () => {
+  return {
+    Queue: class MockQueue {
+      add = mockAdd;
+      close = vi.fn().mockResolvedValue(undefined);
+    },
+  };
+});
+
+// ── Mock fs/promises.writeFile (used by upload to save temp file) ───────────
+vi.mock("fs/promises", async () => {
+  const actual = await vi.importActual<typeof import("fs/promises")>("fs/promises");
+  return {
+    ...actual,
+    writeFile: vi.fn().mockResolvedValue(undefined),
+  };
+});
+
 import app from "../app.js";
 import { jobService } from "../services/jobService.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/** Minimal valid 1×1 JPEG (smallest valid JPEG possible) */
+/** Minimal valid 1x1 JPEG */
 function makeMinimalJpeg(): Buffer {
   return Buffer.from(
     "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsL" +
       "DBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/" +
       "2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy" +
-      "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QA" +
+      "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QA" +
       "HwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF" +
       "BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkK" +
       "FhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1" +
@@ -28,10 +52,11 @@ function makeMinimalJpeg(): Buffer {
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("Image Processing API", () => {
-  let testJobId: string | undefined;
+  beforeEach(() => {
+    mockAdd.mockClear();
+  });
 
   afterEach(() => {
-    // Reset the in-memory job store between tests
     jobService.jobs.clear();
   });
 
@@ -69,7 +94,10 @@ describe("Image Processing API", () => {
       expect(typeof res.body.job_id).toBe("string");
       expect(res.body.status).toBe("pending");
 
-      testJobId = res.body.job_id;
+      // Verify BullMQ queue.add was called
+      expect(mockAdd).toHaveBeenCalledWith("process-image", expect.objectContaining({
+        jobId: res.body.job_id,
+      }));
     });
   });
 
@@ -85,7 +113,6 @@ describe("Image Processing API", () => {
     });
 
     it("returns job status for a valid job", async () => {
-      // Upload first to get a job_id
       const jpeg = makeMinimalJpeg();
       const uploadRes = await request(app)
         .post("/api/upload")
@@ -103,7 +130,7 @@ describe("Image Processing API", () => {
       );
     });
 
-    it("eventually reaches completed or failed", async () => {
+    it("returns correct structure for completed job (via internal endpoint)", async () => {
       const jpeg = makeMinimalJpeg();
       const uploadRes = await request(app)
         .post("/api/upload")
@@ -113,24 +140,63 @@ describe("Image Processing API", () => {
         });
       const jobId = uploadRes.body.job_id;
 
-      // Poll up to 15 times (15 seconds) for terminal state
-      let terminal = false;
-      for (let i = 0; i < 15; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
-        const res = await request(app).get(`/api/jobs/${jobId}/status`);
-        if (["completed", "failed"].includes(res.body.status)) {
-          terminal = true;
-          expect(res.body.job_id).toBe(jobId);
-          if (res.body.status === "completed") {
-            expect(res.body.download_url).toBeDefined();
-          }
-          if (res.body.status === "failed") {
-            expect(res.body.error).toBeDefined();
-          }
-          break;
-        }
-      }
-      expect(terminal).toBe(true);
+      // Simulate worker completing the job via internal endpoint
+      await request(app)
+        .post(`/api/internal/jobs/${jobId}/status`)
+        .send({ status: "completed", downloadUrl: `/api/download/${jobId}` });
+
+      const res = await request(app).get(`/api/jobs/${jobId}/status`);
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("completed");
+      expect(res.body.download_url).toBe(`/api/download/${jobId}`);
+    });
+
+    it("returns correct structure for failed job (via internal endpoint)", async () => {
+      const jpeg = makeMinimalJpeg();
+      const uploadRes = await request(app)
+        .post("/api/upload")
+        .attach("image", jpeg, {
+          filename: "test.jpg",
+          contentType: "image/jpeg",
+        });
+      const jobId = uploadRes.body.job_id;
+
+      // Simulate worker failing the job
+      await request(app)
+        .post(`/api/internal/jobs/${jobId}/status`)
+        .send({ status: "failed", error: "Sharp processing error" });
+
+      const res = await request(app).get(`/api/jobs/${jobId}/status`);
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("failed");
+      expect(res.body.error).toBe("Sharp processing error");
+    });
+  });
+
+  // ── Internal Status Endpoint ──────────────────────────────────────────
+
+  describe("POST /api/internal/jobs/:jobId/status", () => {
+    it("returns 404 for non-existent job", async () => {
+      const res = await request(app)
+        .post("/api/internal/jobs/00000000-0000-0000-0000-000000000000/status")
+        .send({ status: "completed" });
+      expect(res.status).toBe(404);
+    });
+
+    it("returns 400 for invalid status", async () => {
+      const jpeg = makeMinimalJpeg();
+      const uploadRes = await request(app)
+        .post("/api/upload")
+        .attach("image", jpeg, {
+          filename: "test.jpg",
+          contentType: "image/jpeg",
+        });
+      const jobId = uploadRes.body.job_id;
+
+      const res = await request(app)
+        .post(`/api/internal/jobs/${jobId}/status`)
+        .send({ status: "invalid" });
+      expect(res.status).toBe(400);
     });
   });
 
@@ -154,7 +220,6 @@ describe("Image Processing API", () => {
         });
       const jobId = uploadRes.body.job_id;
 
-      // Check immediately — job is still pending
       const res = await request(app).get(`/api/download/${jobId}`);
       expect(res.status).toBe(400);
       expect(res.body.error).toContain("not completed");
